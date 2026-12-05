@@ -16,7 +16,7 @@ from google.oauth2 import id_token
 logger = logging.getLogger("django_database_task.cloudtasks.auth")
 
 
-def create_oidc_auth_handler(audience):
+def create_oidc_auth_handler(audience, service_account_email=None):
     """
     Create an OIDC authentication handler for Cloud Tasks.
 
@@ -25,6 +25,12 @@ def create_oidc_auth_handler(audience):
 
     Args:
         audience: The expected audience claim in the token.
+        service_account_email: The service account Cloud Tasks signs the token
+            as. When given (or set as CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL),
+            the token's email claim must equal it and email_verified must be
+            true, so a Google-signed token issued to any other service
+            account is refused, whoever obtained it. None checks no email,
+            which is what releases before this check accepted.
 
     Returns:
         A callable that takes a request and returns:
@@ -35,7 +41,12 @@ def create_oidc_auth_handler(audience):
         # In CloudTasksBroker
         def get_auth_handlers(self, endpoint=None):
             if self.oidc_audience:
-                return [create_oidc_auth_handler(self.oidc_audience)]
+                return [
+                    create_oidc_auth_handler(
+                        self.oidc_audience,
+                        service_account_email=self.oidc_service_account,
+                    )
+                ]
             return []
     """
 
@@ -64,6 +75,25 @@ def create_oidc_auth_handler(audience):
                 "accounts.google.com",
             ]:
                 raise ValueError(f"Invalid issuer: {issuer}")
+
+            # Verify the token was issued to the service account Cloud Tasks
+            # signs as. Google's signature and the audience prove only that
+            # the token was issued for this endpoint, not to whom: any service
+            # account can obtain an ID token for an arbitrary audience, so
+            # without this check one of those is accepted on every task
+            # endpoint (#74).
+            from django.conf import settings
+
+            expected_email = service_account_email or getattr(
+                settings, "CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL", None
+            )
+            if expected_email:
+                if claims.get("email") != expected_email:
+                    raise ValueError(
+                        f"Invalid service account email: {claims.get('email')}"
+                    )
+                if claims.get("email_verified") is not True:
+                    raise ValueError("Email is not verified")
 
             # Attach claims to request for use in view
             request.cloud_tasks_claims = claims
@@ -99,7 +129,7 @@ def create_oidc_auth_handler(audience):
     return handler
 
 
-def verify_cloud_tasks_oidc(view_func=None, audience=None):
+def verify_cloud_tasks_oidc(view_func=None, audience=None, service_account_email=None):
     """
     Decorator to verify OIDC tokens from Cloud Tasks.
 
@@ -110,6 +140,9 @@ def verify_cloud_tasks_oidc(view_func=None, audience=None):
         view_func: The view function to wrap.
         audience: The expected audience claim in the token.
                   If not provided, uses CLOUD_TASKS_OIDC_AUDIENCE setting.
+        service_account_email: The service account Cloud Tasks signs the token
+                  as. If not provided, uses
+                  CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL setting.
 
     Usage:
         @verify_cloud_tasks_oidc(audience="https://myapp.example.com")
@@ -140,8 +173,14 @@ def verify_cloud_tasks_oidc(view_func=None, audience=None):
                     {"error": "OIDC audience not configured"}, status=500
                 )
 
+            expected_email = service_account_email or getattr(
+                settings, "CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL", None
+            )
+
             # Use the auth handler
-            handler = create_oidc_auth_handler(aud)
+            handler = create_oidc_auth_handler(
+                aud, service_account_email=expected_email
+            )
             error_response = handler(request)
             if error_response:
                 return error_response

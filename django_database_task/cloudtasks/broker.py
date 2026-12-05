@@ -129,7 +129,11 @@ class CloudTasksBroker(HTTPPushBroker):
             except Exception:
                 return []
 
-        return [create_oidc_auth_handler(audience)]
+        return [
+            create_oidc_auth_handler(
+                audience, service_account_email=self.oidc_service_account
+            )
+        ]
 
     def notify(self, task_result):
         """

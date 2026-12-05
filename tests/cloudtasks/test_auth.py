@@ -248,3 +248,132 @@ class TestVerifyCloudTasksOIDC:
         mock_verify.assert_called_once()
         call_args = mock_verify.call_args
         assert call_args.kwargs["audience"] == "https://from-settings.com"
+
+
+class TestServiceAccountEmailCheck:
+    """The email claim must match the account Cloud Tasks signs as (#74)."""
+
+    @pytest.fixture
+    def request_factory(self):
+        return RequestFactory()
+
+    def _request(self, request_factory):
+        return request_factory.post(
+            "/tasks/execute/123/", HTTP_AUTHORIZATION="Bearer valid-token"
+        )
+
+    def _verify(self, claims):
+        from unittest.mock import patch
+
+        with patch(
+            "django_database_task.cloudtasks.auth.id_token.verify_oauth2_token"
+        ) as mock_verify:
+            mock_verify.return_value = claims
+            yield mock_verify
+
+    def test_accepts_the_expected_account(self, request_factory, settings):
+        """A token issued to the configured account is accepted."""
+        settings.CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL = None
+        from django_database_task.cloudtasks import create_oidc_auth_handler
+
+        handler = create_oidc_auth_handler(
+            "https://example.com",
+            service_account_email="cloudtasks@example.iam.gserviceaccount.com",
+        )
+        claims = {
+            "iss": "https://accounts.google.com",
+            "email": "cloudtasks@example.iam.gserviceaccount.com",
+            "email_verified": True,
+        }
+        request = self._request(request_factory)
+
+        for _ in self._verify(claims):
+            response = handler(request)
+
+        assert response is None
+        assert request.cloud_tasks_claims == claims
+
+    def test_rejects_a_token_issued_to_another_account(self, request_factory, settings):
+        """A Google-signed token for another service account is refused."""
+        settings.CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL = None
+        from django_database_task.cloudtasks import create_oidc_auth_handler
+
+        handler = create_oidc_auth_handler(
+            "https://example.com",
+            service_account_email="cloudtasks@example.iam.gserviceaccount.com",
+        )
+        claims = {
+            "iss": "https://accounts.google.com",
+            "email": "attacker@attacker-project.iam.gserviceaccount.com",
+            "email_verified": True,
+        }
+
+        for _ in self._verify(claims):
+            response = handler(self._request(request_factory))
+
+        assert response is not None
+        assert response.status_code == 401
+        assert b"Invalid service account email" in response.content
+
+    def test_rejects_an_unverified_email(self, request_factory, settings):
+        """email_verified must be true when an account is expected."""
+        settings.CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL = None
+        from django_database_task.cloudtasks import create_oidc_auth_handler
+
+        handler = create_oidc_auth_handler(
+            "https://example.com",
+            service_account_email="cloudtasks@example.iam.gserviceaccount.com",
+        )
+        claims = {
+            "iss": "https://accounts.google.com",
+            "email": "cloudtasks@example.iam.gserviceaccount.com",
+            "email_verified": False,
+        }
+
+        for _ in self._verify(claims):
+            response = handler(self._request(request_factory))
+
+        assert response is not None
+        assert response.status_code == 401
+        assert b"Email is not verified" in response.content
+
+    def test_the_setting_configures_the_expected_account(
+        self, request_factory, settings
+    ):
+        """CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL is used when no argument is."""
+        settings.CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL = (
+            "cloudtasks@example.iam.gserviceaccount.com"
+        )
+        from django_database_task.cloudtasks import create_oidc_auth_handler
+
+        handler = create_oidc_auth_handler("https://example.com")
+        claims = {
+            "iss": "https://accounts.google.com",
+            "email": "cloudtasks@example.iam.gserviceaccount.com",
+            "email_verified": True,
+        }
+        request = self._request(request_factory)
+
+        for _ in self._verify(claims):
+            response = handler(request)
+
+        assert response is None
+
+    def test_without_an_expected_account_no_email_is_checked(
+        self, request_factory, settings
+    ):
+        """No argument and no setting keeps accepting what it accepted (#74)."""
+        settings.CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL = None
+        from django_database_task.cloudtasks import create_oidc_auth_handler
+
+        handler = create_oidc_auth_handler("https://example.com")
+        claims = {
+            "iss": "https://accounts.google.com",
+            "email": "anyone@anywhere.iam.gserviceaccount.com",
+        }
+        request = self._request(request_factory)
+
+        for _ in self._verify(claims):
+            response = handler(request)
+
+        assert response is None
