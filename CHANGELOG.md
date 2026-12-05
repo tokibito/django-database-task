@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Security
+
+- **The Cloud Tasks OIDC handler now checks the token's `email` claim.**
+  `create_oidc_auth_handler()` verified Google's signature, the audience and
+  the issuer, but not who the token was issued to: any service account in any
+  Google Cloud project, the caller's own included, can be given an ID token
+  for an arbitrary audience, and the audience is the handler URL, which is no
+  secret, so such a token was accepted on every task endpoint. The handler
+  now refuses the request with `401` unless the token's `email` equals the
+  service account Cloud Tasks signs as and `email_verified` is true, and the
+  broker passes its `OIDC_SERVICE_ACCOUNT_EMAIL`, so every bundled backend
+  and every `AUTH_HANDLERS` configuration that sets it gets the check with
+  no change. Requests from Cloud Tasks carry exactly that account, so
+  existing projects need no changes; a deployment that verifies tokens
+  without an expected account (neither the argument nor the
+  `CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL` setting) keeps accepting what it
+  accepted. `verify_cloud_tasks_oidc()` takes a `service_account_email`
+  argument and reads the same setting.
+  ([#74](https://github.com/tokibito/django-database-task/issues/74))
+
 ### Added
 
 - **`--max-tasks-jitter J` on `run_database_tasks`.** Each worker adds a
